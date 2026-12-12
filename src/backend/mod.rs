@@ -95,16 +95,6 @@ pub struct Backend {
     pub ffmpeg_location: PathBuf,
 }
 
-impl Backend {
-    pub fn ffmpeg(&self) -> PathBuf {
-        self.ffmpeg_location.join(format!("ffmpeg{}", exe_suffix()))
-    }
-
-    pub fn ffprobe(&self) -> PathBuf {
-        self.ffmpeg_location.join(format!("ffprobe{}", exe_suffix()))
-    }
-}
-
 /// A JavaScript runtime for yt-dlp's YouTube challenge solver, if installed.
 /// VEO_JS_RUNTIME=name:path overrides the search.
 pub fn js_runtime() -> Option<&'static (String, PathBuf)> {

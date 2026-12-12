@@ -106,6 +106,7 @@ pub fn default_disk_checker(cache: &Path, destination: &Path, bytes: Option<f64>
 pub struct Deps<'a> {
     pub cancel: &'a Cancel,
     pub reporter: Arc<dyn Reporter>,
+    pub media_cache: &'a std::sync::Mutex<Option<PathBuf>>,
     pub backend: &'a BackendResolver<'a>,
     pub runner: &'a Runner<'a>,
     pub compatibility_runner: &'a Runner<'a>,
@@ -123,6 +124,7 @@ impl Deps<'_> {
         Deps {
             cancel: self.cancel,
             reporter,
+            media_cache: self.media_cache,
             backend: self.backend,
             runner: self.runner,
             compatibility_runner: self.compatibility_runner,

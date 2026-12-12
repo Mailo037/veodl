@@ -5,12 +5,24 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+#[derive(Clone, Debug)]
+pub struct DirectProbe {
+    pub total: u64,
+    pub range_etag: Option<String>,
+}
+
 /// The parts of yt-dlp's info JSON that veo reads. Unknown fields are skipped
 /// while parsing, which keeps memory low for multi-megabyte playlist dumps.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Metadata {
-    /// Full extractor result, retained only for this invocation, never archived.
+    /// In-memory HTTP probe, never stored in history or handed to yt-dlp.
+    #[serde(skip)]
+    pub direct: Option<DirectProbe>,
+    /// Validated backend JSON, passed through without re-encoding.
+    #[serde(skip)]
+    pub raw_extraction: Option<std::sync::Arc<String>>,
+    /// Parsed fields needed for native HTTP or unwrapping playlist entries.
     #[serde(skip)]
     pub extraction: Option<std::sync::Arc<Value>>,
     #[serde(deserialize_with = "text", skip_serializing_if = "Option::is_none")]

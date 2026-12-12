@@ -29,26 +29,28 @@ struct Source {
     headers: Vec<(String, String)>,
 }
 
+pub(super) fn eligible(options: &Options) -> bool {
+    options.native_http
+        && !options.audio
+        && !options.recode
+        && options.cookies.is_none()
+        && options.cookies_from_browser.is_none()
+        && !options.subs
+        && !options.auto_subs
+        && options.sub_langs.is_none()
+        && !options.embed_subs
+        && !options.embed_metadata
+        && !options.embed_thumbnail
+        && options.section.is_none()
+        && options.sponsorblock_remove.is_none()
+}
+
 fn source(options: &Options, metadata: &Metadata) -> Option<Source> {
-    if !options.native_http
-        || options.audio
-        || options.recode
-        || options.cookies.is_some()
-        || options.cookies_from_browser.is_some()
-        || options.subs
-        || options.auto_subs
-        || options.sub_langs.is_some()
-        || options.embed_subs
-        || options.embed_metadata
-        || options.embed_thumbnail
-        || options.section.is_some()
-        || options.sponsorblock_remove.is_some()
-        || metadata.drm()
-        || metadata.live()
-        || metadata.is_collection()
-        || metadata.formats().len() > 1
-    {
+    if !eligible(options) || metadata.drm() || metadata.live() || metadata.is_collection() || metadata.formats().len() > 1 {
         return None;
+    }
+    if metadata.direct.is_some() {
+        return Some(Source { url: metadata.url.clone()?, ext: metadata.ext.clone()?, headers: vec![] });
     }
     let raw = metadata.extraction.as_deref()?;
     let candidate = if raw.get("url").and_then(Value::as_str).is_some() { raw } else { raw.get("formats")?.as_array()?.first()? };
@@ -103,6 +105,85 @@ fn source(options: &Options, metadata: &Metadata) -> Option<Source> {
 
 pub(super) fn source_url(options: &Options, metadata: &Metadata) -> Option<String> {
     source(options, metadata).map(|source| source.url)
+}
+
+fn signature(ext: &str, bytes: &[u8]) -> bool {
+    match ext {
+        "mp4" | "m4v" | "mov" => bytes.get(4..8) == Some(b"ftyp"),
+        "webm" | "mkv" => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        _ => false,
+    }
+}
+
+/// Only bypass extraction for standalone, unambiguous media. Keep the
+/// validator from this request so the transfer needs no second range probe.
+pub(crate) fn direct_metadata(options: &Options, cancel: &Cancel) -> Option<Metadata> {
+    if !eligible(options)
+        || options.quality != "best"
+        || options.playlist
+        || options.entry_index.is_some()
+        || options.entry_url.is_some()
+        || options.media_url.is_some()
+        || options.source.is_some()
+        || options.list_sources
+        || options.list_subs
+        || options.list_formats
+        || options.list_qualities
+        || options.folder_template.is_some()
+        || options.filename_template.is_some()
+    {
+        return None;
+    }
+    let url = url::Url::parse(&options.url).ok()?;
+    let name = url.path_segments()?.next_back()?;
+    let (stem, suffix) = name.rsplit_once('.')?;
+    let ext = suffix.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "m4v" => "video/x-m4v",
+        _ => return None,
+    };
+    if stem.is_empty() || options.format.as_ref().is_some_and(|format| format != &ext) {
+        return None;
+    }
+    let title = percent_encoding::percent_decode_str(stem).decode_utf8().ok()?;
+    if title.chars().any(|c| c.is_control() || matches!(c, '/' | '\\')) {
+        return None;
+    }
+    let source = Source { url: options.url.clone(), ext: ext.clone(), headers: vec![] };
+    let mut response = request(&source, Some((0, 31)), None, cancel).ok()?;
+    if !http::header(&response, "content-type")?.split(';').next()?.trim().eq_ignore_ascii_case(mime)
+        || response.headers().contains_key("content-disposition")
+        || response.headers().contains_key("set-cookie")
+    {
+        return None;
+    }
+    let (total, range_etag) = match response.status().as_u16() {
+        206 => {
+            let (0, 31, total) = content_range(&response)? else { return None };
+            (total, validator(&response))
+        }
+        200 => (http::header(&response, "content-length")?.parse().ok()?, None),
+        _ => return None,
+    };
+    let mut prefix = [0; 32];
+    response.body_mut().as_reader().read_exact(&mut prefix).ok()?;
+    if total < 32 || !signature(&ext, &prefix) {
+        return None;
+    }
+    Some(Metadata {
+        direct: Some(crate::metadata::DirectProbe { total, range_etag }),
+        title: Some(title.into_owned()),
+        url: Some(options.url.clone()),
+        webpage_url: Some(options.url.clone()),
+        ext: Some(ext),
+        protocol: Some(url.scheme().into()),
+        filesize: Some(total as f64),
+        ..Metadata::default()
+    })
 }
 
 fn client() -> &'static Agent {
@@ -253,7 +334,6 @@ fn copy_body(response: &mut Response<Body>, file: &mut File, expected: Option<u6
     if expected.is_some_and(|expected| copied != expected) {
         return Err(Error::msg("Native HTTP connection interrupted: incomplete response."));
     }
-    file.sync_all()?;
     Ok(())
 }
 
@@ -271,6 +351,7 @@ fn plain(source: &Source, staging: &Path, cancel: &Cancel, reporter: &dyn Report
     let mut file = state::create_private(&partial)?;
     let meter = Meter { total, done: AtomicU64::new(0), initial: 0, started: Instant::now(), last: Mutex::new(Instant::now()), reporter };
     copy_body(&mut response, &mut file, total, cancel, &AtomicBool::new(false), &meter)?;
+    file.sync_all()?;
     if file.metadata()?.len() == 0 {
         return Err(unsupported("empty media response"));
     }
@@ -300,27 +381,52 @@ fn discard_ranges(staging: &Path) -> Result<()> {
     crate::fsutil::remove_file(&staging.join("native-resume.json"))
 }
 
+#[cfg(test)]
 fn transfer(source: &Source, options: &Options, staging: &Path, cancel: &Cancel, reporter: &dyn Reporter, connections: u32) -> Result<PathBuf> {
-    let mut probe = request(source, Some((0, 0)), None, cancel)?;
-    if probe.status().as_u16() == 200 {
-        discard_ranges(staging)?;
-        return plain(source, staging, cancel, reporter, Some(probe));
-    }
-    let total = match content_range(&probe) {
-        Some((0, 0, total)) => total,
-        _ => return Err(unsupported("invalid range probe")),
+    transfer_probed(source, options, staging, cancel, reporter, connections, None)
+}
+
+fn transfer_probed(
+    source: &Source,
+    options: &Options,
+    staging: &Path,
+    cancel: &Cancel,
+    reporter: &dyn Reporter,
+    connections: u32,
+    direct: Option<&crate::metadata::DirectProbe>,
+) -> Result<PathBuf> {
+    let (total, etag) = if let Some(info) = direct {
+        let Some(etag) = &info.range_etag else {
+            discard_ranges(staging)?;
+            let response = request(source, None, None, cancel)?;
+            if http::header(&response, "content-length").and_then(|v| v.parse().ok()) != Some(info.total) {
+                return Err(unsupported("file size changed"));
+            }
+            return plain(source, staging, cancel, reporter, Some(response));
+        };
+        (info.total, etag.clone())
+    } else {
+        let mut probe = request(source, Some((0, 0)), None, cancel)?;
+        if probe.status().as_u16() == 200 {
+            discard_ranges(staging)?;
+            return plain(source, staging, cancel, reporter, Some(probe));
+        }
+        let total = match content_range(&probe) {
+            Some((0, 0, total)) => total,
+            _ => return Err(unsupported("invalid range probe")),
+        };
+        let Some(etag) = validator(&probe) else {
+            drop(probe);
+            discard_ranges(staging)?;
+            return plain(source, staging, cancel, reporter, None);
+        };
+        let mut byte = Vec::new();
+        probe.body_mut().with_config().limit(2).reader().read_to_end(&mut byte)?;
+        if byte.len() != 1 {
+            return Err(unsupported("invalid range probe length"));
+        }
+        (total, etag)
     };
-    let Some(etag) = validator(&probe) else {
-        drop(probe);
-        discard_ranges(staging)?;
-        return plain(source, staging, cancel, reporter, None);
-    };
-    let mut byte = Vec::new();
-    probe.body_mut().with_config().limit(2).reader().read_to_end(&mut byte)?;
-    if byte.len() != 1 {
-        return Err(unsupported("invalid range probe length"));
-    }
-    drop(probe);
     let marker = staging.join("native-resume.json");
     let key = state::digest(&json!(source.url));
     let previous: Option<Resume> = if options.resume { state::read_json(&marker).ok().flatten() } else { None };
@@ -437,7 +543,16 @@ pub(super) fn download(
 ) -> Result<Option<Vec<String>>> {
     let Some(source) = source(options, metadata) else { return Ok(None) };
     reporter.status("Downloading direct media with Rust HTTP…");
-    match transfer(&source, options, staging, cancel, reporter, connections.min(options.http_connections.max(1))) {
+    match transfer_probed(&source, options, staging, cancel, reporter, connections.min(options.http_connections.max(1)), metadata.direct.as_ref()) {
+        Ok(file) if metadata.direct.is_some() => {
+            let mut prefix = [0; 32];
+            File::open(&file)?.read_exact(&mut prefix)?;
+            if !signature(&source.ext, &prefix) {
+                fs::remove_file(file)?;
+                return Ok(None);
+            }
+            Ok(Some(vec![paths::display(file)]))
+        }
         Ok(file) => Ok(Some(vec![paths::display(file)])),
         Err(error) if error.message.starts_with(UNSUPPORTED) && !cancel.is_cancelled() => {
             discard_ranges(staging)?;
@@ -547,7 +662,10 @@ mod tests {
             }
             let truncate = current_mode == 2 && requested != Some((0, 0)) && mode.compare_exchange(2, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok();
             let length = if truncate { (end - start).div_ceil(2) } else { end - start + 1 };
-            let chunk = vec![version as u8; 64 * 1024];
+            let mut chunk = vec![version as u8; 64 * 1024];
+            if current_mode == 5 && start == 0 {
+                chunk[4..8].copy_from_slice(b"ftyp");
+            }
             let mut left = length;
             while left > 0 {
                 let count = left.min(chunk.len() as u64) as usize;
@@ -583,6 +701,33 @@ mod tests {
                 assert!(joined.is_ok());
             }
         }
+    }
+
+    #[test]
+    fn direct_probe_reuses_validator_without_extractor_or_second_probe() {
+        let server = Server::new(5);
+        let options = Options { url: server.url.replace("video.mp4", "My%20clip.mp4?token=private"), quality: "best".into(), ..server.options() };
+        let cancel = Cancel::new();
+        let metadata = direct_metadata(&options, &cancel).unwrap();
+        assert_eq!(metadata.title.as_deref(), Some("My clip"));
+        assert!(metadata.extraction.is_none());
+        let files = download(&options, &metadata, &server.directory, &cancel, &NullReporter, 4).unwrap().unwrap();
+        assert_eq!(fs::metadata(&files[0]).unwrap().len(), MIN_RANGE * 3 + 19);
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[0], Some((0, 31)));
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[test]
+    fn direct_probe_rejects_credentials_and_fake_containers() {
+        let server = Server::new(0);
+        let mut options = Options { url: server.url.clone(), quality: "best".into(), cookies: Some("cookies.txt".into()), ..server.options() };
+        let cancel = Cancel::new();
+        assert!(direct_metadata(&options, &cancel).is_none());
+        assert!(server.requests.lock().unwrap().is_empty());
+        options.cookies = None;
+        assert!(direct_metadata(&options, &cancel).is_none());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 
     #[test]

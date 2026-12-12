@@ -27,10 +27,16 @@ pub(super) struct ExtractionFile(PathBuf);
 impl ExtractionFile {
     pub fn write(staging: &Path, metadata: &Metadata) -> Result<Option<Self>> {
         use std::io::Write;
-        let Some(extraction) = &metadata.extraction else { return Ok(None) };
+        if metadata.raw_extraction.is_none() && metadata.extraction.is_none() {
+            return Ok(None);
+        }
         let file = Self(staging.join(format!("extractor-{}.json", crate::state::uuid())));
-        let mut handle = crate::state::create_private(&file.0)?;
-        serde_json::to_writer(&mut handle, extraction.as_ref())?;
+        let mut handle = std::io::BufWriter::with_capacity(64 * 1024, crate::state::create_private(&file.0)?);
+        if let Some(raw) = &metadata.raw_extraction {
+            handle.write_all(raw.as_bytes())?;
+        } else if let Some(extraction) = &metadata.extraction {
+            serde_json::to_writer(&mut handle, extraction.as_ref())?;
+        }
         handle.flush()?;
         Ok(Some(file))
     }
@@ -75,7 +81,10 @@ pub fn fetch_metadata(options: &Options, backend: &Backend, runner: &Runner, can
         }
         // Keep flat playlist dumps lean. Single-video results retain all backend
         // fields (headers, fragment tables, format IDs) for --load-info-json.
-        if !metadata.is_collection() {
+        let listing = options.dry_run || options.list_sources || options.list_subs || options.list_formats || options.list_qualities;
+        if !listing && !metadata.is_collection() && options.entry_index.is_none() && (!super::native::eligible(options) || metadata.formats().len() > 1) {
+            metadata.raw_extraction = Some(std::sync::Arc::new(raw));
+        } else if !listing && !metadata.is_collection() {
             let mut extraction: Value = serde_json::from_str(&raw)?;
             if options.entry_index.is_some() && extraction.get("entries").is_some() {
                 extraction = extraction
@@ -241,6 +250,7 @@ pub(super) fn estimate_json(estimate: &Estimate, map: &mut Map<String, Value>) {
 /// `veo --dry-run`: inspect and report what would happen without writing.
 pub fn plan_download(options: &Options, tools: &Tools, prefetched: Option<Metadata>) -> Result<(Map<String, Value>, Estimate)> {
     let directory = paths::resolve(&options.output);
+    let prefetched = prefetched.or_else(|| super::native::direct_metadata(options, tools.cancel));
     let metadata = match prefetched {
         Some(metadata) => announce(tools.reporter, metadata),
         None => fetch_metadata(options, &(tools.backend)(tools.cancel, tools.reporter)?, tools.runner, tools.cancel, tools.reporter)?,
@@ -272,7 +282,7 @@ pub fn plan_download(options: &Options, tools: &Tools, prefetched: Option<Metada
     } else {
         vec![staged_title("media.mp4", &metadata, options.rename.as_deref())]
     };
-    let extension = predicted_extension(options);
+    let extension = metadata.direct.as_ref().and(metadata.ext.clone()).unwrap_or_else(|| predicted_extension(options));
     let reserved: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
     let exists = |candidate: &Path| reserved.lock().unwrap().contains(candidate) || fs::metadata(candidate).is_ok();
     let mut planned = Vec::new();

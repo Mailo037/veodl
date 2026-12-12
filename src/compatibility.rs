@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::backend::Backend;
 use crate::cancel::Cancel;
 use crate::downloader::Runner;
 use crate::error::{Error, Result};
@@ -15,7 +14,7 @@ use crate::progress::Reporter;
 /// re-encoding only the streams that need it.
 pub fn ensure_compatibility(
     file: &Path,
-    backend: &Backend,
+    media_dir: &Path,
     runner: &Runner,
     cancel: &Cancel,
     convert: bool,
@@ -24,7 +23,7 @@ pub fn ensure_compatibility(
 ) -> Result<PathBuf> {
     *probe_out = None;
     let probe = runner(
-        &backend.ffprobe(),
+        &media_dir.join(format!("ffprobe{}", paths::exe_suffix())),
         &["-v", "error", "-show_format", "-show_streams", "-of", "json"].iter().map(|arg| arg.to_string()).chain([paths::display(file)]).collect::<Vec<_>>(),
         cancel,
         None,
@@ -103,7 +102,7 @@ pub fn ensure_compatibility(
     args.extend(["-movflags", "+faststart"].iter().map(|arg| arg.to_string()));
     args.push(paths::display(&temporary));
     let result = (|| -> Result<PathBuf> {
-        runner(&backend.ffmpeg(), &args, cancel, None)?;
+        runner(&media_dir.join(format!("ffmpeg{}", paths::exe_suffix())), &args, cancel, None)?;
         fs::rename(&temporary, &target)?;
         if file != target {
             fs::remove_file(file)?;

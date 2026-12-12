@@ -64,7 +64,7 @@ pub fn download_with(options: &Options, deps: &Deps, prefetched: Option<Metadata
     let cached: Option<Value> = if options.incognito { None } else { state::read_json(&staging_path.join("job.json"))? };
     let ready = read_ready_transfer(options, &local_root, cancel, cached.as_ref().or(Some(&Value::Null)).filter(|value| !value.is_null()), state::now_ms())?;
     let ready_manifest: Option<Manifest> = ready.as_ref().and_then(|value| serde_json::from_value(value.clone()).ok());
-    let backend = if ready_manifest.is_some() { None } else { Some((deps.backend)(cancel, reporter)?) };
+    let mut backend = None;
     timer.switch("metadata");
     let prefetched = prefetched.filter(|_| options.entry_index.is_none());
     let metadata = match (&ready_manifest, prefetched) {
@@ -72,11 +72,21 @@ pub fn download_with(options: &Options, deps: &Deps, prefetched: Option<Metadata
         (None, Some(metadata)) => announce(reporter, metadata),
         (None, None) => adaptive_run(options.adaptive_concurrency, deps.adaptive, cancel, reporter, Some(&timer), deps.wait, |_| {
             let _connection = deps.adaptive.acquire(1, options.concurrent_fragments.max(options.http_connections), 1, options.adaptive_concurrency, cancel)?;
-            fetch_metadata(options, backend.as_ref().expect("backend"), deps.runner, cancel, reporter)
+            if let Some(metadata) = super::native::direct_metadata(options, cancel) {
+                return Ok(metadata);
+            }
+            let tools = (deps.backend)(cancel, reporter)?;
+            let result = fetch_metadata(options, &tools, deps.runner, cancel, reporter);
+            backend = Some(tools);
+            result
         })?,
     };
     if metadata.entries.is_some() && options.entry_index.is_none() {
-        return download_collection(options, &metadata, deps, backend.as_ref().expect("backend for playlists"));
+        let tools = match backend {
+            Some(tools) => tools,
+            None => (deps.backend)(cancel, reporter)?,
+        };
+        return download_collection(options, &metadata, deps, &tools);
     }
     let destination = media_destination(options, &metadata, &staged_title("media.mp4", &metadata, options.rename.as_deref()))?;
     let directory = destination.directory.clone();
@@ -216,7 +226,6 @@ pub fn download_with(options: &Options, deps: &Deps, prefetched: Option<Metadata
             state::write_json(&manifest_file, current)?;
             reporter.status(if options.audio { "Downloading audio…" } else { "Downloading…" });
             timer.switch("download");
-            let backend = backend.as_ref().expect("backend for downloads");
             let template = staging_template(&staging, false);
             let native_source = super::native::source_url(options, &metadata);
             let transfer_host = deps.adaptive.for_url(native_source.as_deref().unwrap_or(options.entry_url.as_deref().unwrap_or(&options.url)));
@@ -243,6 +252,10 @@ pub fn download_with(options: &Options, deps: &Deps, prefetched: Option<Metadata
                 if let Some(files) = super::native::download(&attempt_options, &metadata, &staging, cancel, reporter, connections.count)? {
                     return Ok(files);
                 }
+                if backend.is_none() {
+                    backend = Some((deps.backend)(cancel, reporter)?);
+                }
+                let backend = backend.as_ref().unwrap();
                 let mut args = backend_args(&attempt_options, backend);
                 args.extend(media_args(&attempt_options, &quality));
                 // A failed process may have left a final filename: --no-overwrites
@@ -329,14 +342,40 @@ pub fn download_with(options: &Options, deps: &Deps, prefetched: Option<Metadata
         let mut probes = std::collections::HashMap::new();
         if !options.audio && current.compatibility_checked != Some(true) && (ready_manifest.is_none() || options.compatible) {
             timer.switch("processing");
-            let tools = match &backend {
-                Some(backend) => backend.clone(),
-                None => (deps.backend)(cancel, reporter)?,
+            let media_dir = match &backend {
+                Some(backend) => backend.ffmpeg_location.clone(),
+                None if metadata.direct.is_some() && crate::paths::platform() != "android" => {
+                    let mut cached = deps.media_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(path) = cached.as_ref() {
+                        path.clone()
+                    } else {
+                        let directory = crate::backend::cache_directory(crate::backend::RELEASE);
+                        fs::create_dir_all(&directory)?;
+                        let location = crate::backend::resolve_media_tools(
+                            &directory,
+                            false,
+                            cancel,
+                            &|message| reporter.status(message),
+                            &|message, outcome| reporter.finish_status(message, outcome),
+                            &crate::backend::MediaHooks::default(),
+                        )?;
+                        *cached = Some(location.clone());
+                        location
+                    }
+                }
+                None => (deps.backend)(cancel, reporter)?.ffmpeg_location,
             };
             for file in staged.iter_mut() {
                 let mut probe = None;
-                *file =
-                    paths::display(ensure_compatibility(Path::new(file), &tools, deps.compatibility_runner, cancel, options.compatible, reporter, &mut probe)?);
+                *file = paths::display(ensure_compatibility(
+                    Path::new(file),
+                    &media_dir,
+                    deps.compatibility_runner,
+                    cancel,
+                    options.compatible,
+                    reporter,
+                    &mut probe,
+                )?);
                 if let (Some(probe), Some(identity)) = (probe, crate::fsutil::identity_of(Path::new(file))) {
                     let info = fs::metadata(&*file)?;
                     probes.insert(file.clone(), (identity, info.len(), info.modified().ok(), probe));

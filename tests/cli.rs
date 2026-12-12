@@ -347,3 +347,41 @@ fn transient_failures_are_retried() {
     assert!(run.status.success(), "{}", stderr(&run));
     assert!(stderr(&run).contains("retrying in 2s (1/2)"));
 }
+
+#[test]
+fn direct_webm_without_ranges_needs_no_extractor() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let sandbox = Sandbox::new("direct-webm");
+    fs::remove_file(sandbox.path("tools").join(exe("yt-dlp"))).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/My%20clip.webm?key=secret", listener.local_addr().unwrap());
+    let mut media = [0u8; 128];
+    media[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: video/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", media.len()).unwrap();
+            stream.write_all(&media).unwrap();
+        }
+    });
+    let preview = sandbox.run(&[&url, "--dry-run", "--json"]);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let plan = &json_lines(&preview)[0];
+    assert_eq!(plan["estimatedBytes"], media.len());
+    assert!(plan["entries"][0]["path"].as_str().unwrap().ends_with("My clip.webm"));
+    let saved = sandbox.run(&[&url, "--json", "--verify"]);
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let file = &json_lines(&saved)[0]["files"][0];
+    assert_eq!(fs::read(file.as_str().unwrap()).unwrap(), media);
+    assert!(!sandbox.path("backend-calls.jsonl").exists());
+    server.join().unwrap();
+}

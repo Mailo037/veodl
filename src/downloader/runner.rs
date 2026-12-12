@@ -16,7 +16,6 @@ pub fn run_backend(executable: &Path, args: &[String], cancel: &Cancel, mut on_l
     let mut output: Vec<u8> = Vec::new();
     let mut errors = String::new();
     let (mut out_lines, mut err_lines) = (Lines::default(), Lines::default());
-    let streaming = on_line.is_some();
     let code = process::run(&command, cancel, |stream, data| {
         match stream {
             Stream::Stdout => {
@@ -56,6 +55,5 @@ pub fn run_backend(executable: &Path, args: &[String], cancel: &Cancel, mut on_l
         };
         return Err(Error::msg(message));
     }
-    let _ = streaming;
-    Ok(String::from_utf8_lossy(&output).into_owned())
+    Ok(String::from_utf8(output).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }

@@ -243,6 +243,7 @@ pub(super) fn run_download(args: Vec<String>, stdout: &Out, stderr: &Out) -> i32
         let job_stdout = stdout.clone().with_live(live.clone());
         let job_stderr = stderr.clone().with_live(live);
         let local_root = crate::download_cache::root();
+        let media_cache = Mutex::new(None);
         let download = |request: &Options,
                         item_reporter: Arc<dyn Reporter>,
                         adaptive: &Adaptive,
@@ -250,6 +251,7 @@ pub(super) fn run_download(args: Vec<String>, stdout: &Out, stderr: &Out) -> i32
                         private: Option<&Path>| {
             let deps = Deps {
                 cancel,
+                media_cache: &media_cache,
                 reporter: item_reporter,
                 backend: &backend_resolver,
                 runner: &downloader::run_backend,

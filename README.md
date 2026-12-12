@@ -271,7 +271,14 @@ example through `veo config edit`. Enable it with `veo URL --profile kompatibel`
   the next attempt; format and quality stay fixed.
   Partials are continued on retry. Use `--no-adaptive-concurrency` to disable this.
 - `--native-http` is on by default for anonymous, direct HTTP(S) video files that
-  require no subtitle, metadata or section processing. Rust reuses HTTP connections
+  require no subtitle, metadata or section processing. At best quality, simple
+  MP4, M4V, MOV, WebM and MKV links can skip yt-dlp entirely on desktop.
+  Rust checks the extension, HTTP content type, size and container signature.
+  The decoded URL filename supplies the title. A dry run reads a short prefix.
+  Format, quality and subtitle listings still use the extractor. FFprobe still
+  checks playback compatibility after download. For an unmodified file when a
+  profile enables embedding, use `veo URL --no-embed-thumbnail --no-embed-metadata`.
+  Rust reuses HTTP connections
   and writes byte ranges into disjoint offsets of one file, avoiding an assembly
   copy. `--http-connections 4` controls native connections (1–16); the shared host
   budget may reduce the effective count. Files smaller than 8 MiB use one range.
@@ -1005,7 +1012,7 @@ as an Actions artifact. The `rust-port` branch also triggers this build.
 GitHub builds all seven native targets and bundles them into the single veodl npm
 package. Branch pushes and manual workflow runs build and upload the npm-package
 artifact without publishing. Pushing a matching version tag (for example,
-v2.0.1) additionally publishes the verified tarball using npm trusted publishing
+v2.1.0) additionally publishes the verified tarball using npm trusted publishing
 with OIDC. Configure Mailo037/veodl and release.yml as the npm trusted publisher,
 with direct npm publishing allowed; no npm token or GitHub environment is needed.
 The publish job alone has id-token: write permission and uses Node 24 and npm 11.
@@ -1013,8 +1020,8 @@ The publish job alone has id-token: write permission and uses Node 24 and npm 11
 After committing and pushing the intended release changes, create and push the tag:
 
 ```sh
-git tag -a v2.0.1 -m "Release v2.0.1"
-git push origin v2.0.1
+git tag -a v2.1.0 -m "Release v2.1.0"
+git push origin v2.1.0
 ```
 
 Wait for the complete workflow, including the publish job, and check npm's latest

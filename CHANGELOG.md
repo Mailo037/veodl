@@ -2,6 +2,19 @@
 
 All notable changes to veo. This project follows [Semantic Versioning](https://semver.org/).
 
+## 2.1.0
+
+### Added
+
+- Rust can now identify and download standalone MP4, M4V, MOV, WebM and MKV links without starting yt-dlp on desktop. For eligible links at best quality, veo checks the HTTP type, size and container signature and uses the decoded filename as the title. Dry runs report the detected extension and size.
+- Direct downloads reuse the initial range validator. Servers without usable ranges can still deliver a single stream. Use `--no-native-http` to force the extractor.
+
+### Changed
+
+- Multi-format and processed downloads pass validated extractor JSON directly to yt-dlp, reducing parsing and temporary file writes. Listings and previews skip unused extraction data.
+- Direct downloads in a batch share media tool verification. Parallel transfers avoid redundant disk flushes while retaining durable resume checkpoints.
+- Platform pages, cookies, thumbnail and metadata embedding, and format listings still use yt-dlp. FFprobe continues to check playback compatibility.
+
 ## 2.0.1
 
 ### Added

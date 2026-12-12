@@ -54,6 +54,10 @@ pub fn resolve_page_source(
     {
         return Ok(PageSource::default());
     }
+    if let Some(metadata) = downloader::native::direct_metadata(options, cancel) {
+        prefetched.lock().unwrap().insert(prefetch_key(options), metadata);
+        return Ok(PageSource::default());
+    }
     let backend: Backend = backend(cancel, reporter)?;
     let inspect =
         |request: &Options, scan: &Cancel| downloader::fetch_metadata(request, &backend, &downloader::run_backend, scan, &crate::progress::NullReporter);

@@ -1,6 +1,6 @@
 {
   "name": "veodl",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "A clean, simple video downloader powered by yt-dlp. Native binary; no Node.js needed at runtime.",
   "type": "module",
   "bin": {
